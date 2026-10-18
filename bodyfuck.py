@@ -296,6 +296,14 @@ def is_pointing(landmarks, direction):
     shoulder, _, wrist = forearm_landmarks(direction)
     return (landmarks[wrist][1] - landmarks[shoulder][1]) * direction > 0
 
+def is_pointing_along(landmarks, direction, margin):
+    # The other arm folded across the chest, its forearm pointing the same way
+    # as the straight arm. Wherever its elbow is, the wrist has to be well past
+    # it on the pointing side. Stretched out for a print, the forearm points the
+    # opposite way, so the two can never be mixed up
+    _, elbow, wrist = forearm_landmarks(-direction)
+    return (landmarks[wrist][1] - landmarks[elbow][1]) * direction > margin
+
 def forearm_angle(landmarks, direction):
     # Angle of the forearm around the elbow. Y grows downwards, so the angle
     # grows clockwise, the way it looks on screen
@@ -784,6 +792,11 @@ def main():
                     # so raising both arms together never steps on the way up
                     left_arm_down = landmarks[PoseLandmark.LEFT_WRIST][2] > landmarks[PoseLandmark.LEFT_SHOULDER][2] + half_upper_arm
                     right_arm_down = landmarks[PoseLandmark.RIGHT_WRIST][2] > landmarks[PoseLandmark.RIGHT_SHOULDER][2] + half_upper_arm
+                    # Out of the way of a step: hanging down, or folded to point
+                    # along with the straight arm. Remember that left and right
+                    # are mirrored, so the left arm points to the right, direction 1
+                    right_arm_free_for_step = right_arm_down or is_pointing_along(landmarks, 1, half_upper_arm)
+                    left_arm_free_for_step = left_arm_down or is_pointing_along(landmarks, -1, half_upper_arm)
 
                     # The facepalm is worked out up front, because it is wanted
                     # twice: further down the chain it deletes a single command,
@@ -879,11 +892,12 @@ def main():
 
                     # Stepping debugger forward/back, and arming the spin.
                     # The pose has to be held for a moment, and the other arm
-                    # kept down, because an arm on its way up to a + or a .
-                    # sweeps straight through it and would otherwise step first
-                    elif (insert_mode or interpreter_paused) and ((elbow_left_straight and left_arm_horizonal and right_arm_down) or (elbow_right_straight and right_arm_horizonal and left_arm_down)):
+                    # kept down or pointing along, because an arm on its way up
+                    # to a + or a . sweeps straight through it and would
+                    # otherwise step first
+                    elif (insert_mode or interpreter_paused) and ((elbow_left_straight and left_arm_horizonal and right_arm_free_for_step) or (elbow_right_straight and right_arm_horizonal and left_arm_free_for_step)):
                         # Remberer that left and right are mirrored
-                        if elbow_left_straight and left_arm_horizonal and right_arm_down:
+                        if elbow_left_straight and left_arm_horizonal and right_arm_free_for_step:
                             if is_pointing(landmarks, 1):
                                 forearm_spin.arm(1)
                             if last_command == 'default' or last_command == '':
@@ -892,7 +906,7 @@ def main():
                             if last_command == '-->' and now - command_started_at >= STEP_HOLD_SECONDS:
                                 last_command = 'stepped'
                                 pending_steps = 1
-                        elif elbow_right_straight and right_arm_horizonal and left_arm_down:
+                        elif elbow_right_straight and right_arm_horizonal and left_arm_free_for_step:
                             if is_pointing(landmarks, -1):
                                 forearm_spin.arm(-1)
                             if last_command == 'default' or last_command == '':
