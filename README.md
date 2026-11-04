@@ -72,6 +72,7 @@ Notice the input is not implemented, neither by me nor Nikolaos Hanselmann
 -	Single step back when paused: Point to the left with a straight right arm to travel back in time!
 -   Fast stepping when paused: Point, then keep the elbow out and crank the forearm around it, the way the hand points, for at least half a turn. The faster you crank, the faster the code steps.
 -   Insert mode: Fold your arms across your chest and hold it for a second. Implemented because the original language can only ever add code to the very end, so a single missing character in the middle means typing the whole program again.
+-   Start over: Clap three times. Whatever mode you are in – editor, interpreter or insert mode – you end up at a blank screen with no code, and the duck line is calibrated to you: it is placed part of the way from your shoulders down to your hips (`DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS`, 50% by default), so it works even when your feet are out of frame. Implemented for stage performances, where fiddling with the camera or clicking to calibrate is clumsy. Every clap acts as soon as it lands, so the double clap still stops or clears at once; the third clap does the rest.
 
 ### Running the program, and it's two modes
 

@@ -45,12 +45,15 @@ STEP_HOLD_SECONDS = 0.2
 CLAP_HANDS_TOGETHER_SECONDS = 1.25
 
 # After a clap has been recognised: how long the Clap! banner stays up.
-# The single-clap banner doubles as the window in which a second clap can still
-# arrive and turn it into a double clap, so the code is not run until it runs
-# out. The double-clap banner is display only, the stop/clear has already
-# happened by then.
+# Every clap acts the moment it lands, and its banner doubles as the window in
+# which the next clap can still arrive and extend the sequence. The single clap
+# is the one exception to acting at once: the code is only run once its window
+# runs out, so a double clap never starts the code first. The double clap stops
+# or clears straight away, and a third clap inside its window does the rest.
+# The triple-clap banner is display only.
 CLAP_SINGLE_DISPLAY_SECONDS = 1.0
-CLAP_DOUBLE_DISPLAY_SECONDS = 0.5
+CLAP_DOUBLE_DISPLAY_SECONDS = 1.0
+CLAP_TRIPLE_DISPLAY_SECONDS = 1.0
 
 # Interpreter pacing: shortest time between two executed brainfuck commands.
 # Inside a [ ] loop it runs faster, so loops do not take forever.
@@ -98,6 +101,11 @@ SPIN_TIMEOUT_SECONDS = 0.4
 # Use the g command to view and test the updated thresholds
 THRESHOLD_DUCK_Y = 250 # Full body: ~200, Office desk: ~400
 THRESHOLD_EDGE = 430
+
+# The triple clap places the duck line this many percent of the way from the
+# shoulders down to the hips. The feet are often out of frame, so the torso is
+# what the line is measured against. 0 is shoulder height, 100 hip height.
+DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS = 50
 
 SHOW_GRID_LINES = False
 
@@ -557,6 +565,7 @@ class ForearmSpin:
 def main():
     global CAMERA_INDEX
     global SHOW_GRID_LINES
+    global THRESHOLD_DUCK_Y
 
     detector = PoseDetector()
     cap = cv2.VideoCapture(CAMERA_INDEX)
@@ -591,13 +600,17 @@ def main():
     # interpreter only reports it on the frames it actually steps
     c, l = 0, 0
 
+    # clap_count drives the single and double clap, and can be reset part way
+    # through a sequence, by leaving insert mode or the program finishing.
+    # clap_total counts every clap in the sequence regardless, so three claps
+    # always make a triple clap, whatever mode they started in.
     clap_count = 0
+    clap_total = 0
+    # Which banner is up, 0 when no clap sequence is going on
     clap_display_count = 0
     clap_stage = ''
     clap_hands_together_deadline = 0.0
     clap_display_until = 0.0
-    clap_print1 = 0
-    clap_print2 = 0
 
     print_lock = 0
     facepalm_lock = 0
@@ -1031,9 +1044,15 @@ def main():
                                     print_lock = 0 # Must return to default between each print command
                                     facepalm_lock = 0
                                 
-                        if clap_print1 == 1 or clap_print2 == 1:
+                        if clap_display_count > 0:
                             if now < clap_display_until:
-                                if clap_display_count >= 2:
+                                if clap_display_count >= 3:
+                                    banner = 'Clap! Clap! Clap!'
+                                    banner_w = get_text_width(banner, cv2.FONT_HERSHEY_PLAIN, 3, FONT_WEIGHT)
+                                    banner_x = int((w - banner_w) / 2)
+                                    draw_white_apha_box(frame, max(0, banner_x - 20), 95, 110, min(w, banner_w + 40))
+                                    cv2.putText(frame, banner, (banner_x, 170), cv2.FONT_HERSHEY_PLAIN, 3, (0,0,255), FONT_WEIGHT)
+                                elif clap_display_count == 2:
                                     draw_white_apha_box(frame, 120, 95, 110, 400)
                                     cv2.putText(frame, 'Clap! Clap!', (150, 180), cv2.FONT_HERSHEY_PLAIN, 4, (0,0,255), FONT_WEIGHT)
                                 elif clap_display_count == 1:
@@ -1070,11 +1089,12 @@ def main():
                                                 interpreter_paused = False
                                                 interpreter_stopped = False
                                                 interpreter_finished_debug_and_print = False
-                                clap_print1 = 0
-                                clap_print2 = 0
+                                clap_display_count = 0
                                 clap_stage = ''
                                 clap_count = 0
+                                clap_total = 0
 
+                        clapped = False
                         if last_command == 'default' or last_command == '':
                             if landmarks[PoseLandmark.LEFT_INDEX][1] > landmarks[PoseLandmark.LEFT_SHOULDER][1] and landmarks[PoseLandmark.RIGHT_INDEX][1] < landmarks[PoseLandmark.RIGHT_SHOULDER][1]:
                                 if landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.LEFT_ELBOW][2] and landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.RIGHT_ELBOW][2]:
@@ -1085,45 +1105,78 @@ def main():
                                 if landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.LEFT_ELBOW][2] and landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.RIGHT_ELBOW][2]:
                                     clap_stage = 'clap'
                                     clap_count += 1
-                        if clap_count >= 2:
-                            if clap_print2 == 0:
-                                clap_display_until = now + CLAP_DOUBLE_DISPLAY_SECONDS
-                                clap_print2 = 1
-                                clap_display_count = 2
-                                # If interpreter is running: stop it
-                                # Otherwise clear code buffer
-                                if execute_code:
-                                    execute_code = False
+                                    clap_total += 1
+                                    clapped = True
+
+                        # Every clap acts as soon as it lands, and opens the
+                        # window for the next one. Only the start of the code
+                        # waits, for the single clap's window to run out above.
+                        if clapped and clap_total >= 3:
+                            # Triple clap: back to a blank screen, whatever mode
+                            # it started in, with the duck line calibrated to
+                            # whoever is standing there. Meant for the stage,
+                            # where nobody wants to fiddle with the camera.
+                            clap_display_until = now + CLAP_TRIPLE_DISPLAY_SECONDS
+                            clap_display_count = 3
+                            # The sequence ends here, a fourth clap starts anew
+                            clap_count = 0
+                            clap_total = 0
+                            clap_stage = ''
+
+                            shoulders_y = (landmarks[PoseLandmark.LEFT_SHOULDER][2] + landmarks[PoseLandmark.RIGHT_SHOULDER][2]) / 2
+                            hips_y = (landmarks[PoseLandmark.LEFT_HIP][2] + landmarks[PoseLandmark.RIGHT_HIP][2]) / 2
+                            duck_y = int(shoulders_y + (hips_y - shoulders_y) * DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS / 100)
+                            # The hips may be guessed outside the frame, where
+                            # the shoulders could never reach the line
+                            THRESHOLD_DUCK_Y = max(0, min(duck_y, h - 1))
+                            save_offsets()
+
+                            insert_mode = False
+                            pending_steps = 0
+                            forearm_spin.disarm()
+                            execute_code = False
+                            interpreter_paused = False
+                            code = ''
+                            caret = 0
+                            code_output = ''
+                            competition_end_time = None
+                            # Make sure cells at the bottom of the screen is hidden
+                            ok, (interpreter_error_line, interpreter_error_char) = interpreter.prepare_code()
+                        elif clapped and clap_count >= 2:
+                            clap_display_until = now + CLAP_DOUBLE_DISPLAY_SECONDS
+                            clap_display_count = 2
+                            # If interpreter is running: stop it
+                            # Otherwise clear code buffer
+                            if execute_code:
+                                execute_code = False
+                                interpreter_paused = False
+                            else:
+                                code = ''
+                                caret = 0
+                                code_output = ''
+                                competition_end_time = None
+                        elif clapped and clap_count == 1:
+                            clap_display_until = now + CLAP_SINGLE_DISPLAY_SECONDS
+                            clap_display_count = 1
+                            if insert_mode:
+                                # Leaving insert mode eats the clap: the deferred
+                                # start never fires, and a second clap arriving
+                                # right after counts as a single clap rather than
+                                # completing a double clap and wiping the code
+                                # that was just edited. It still counts towards
+                                # a triple clap, through clap_total.
+                                insert_mode = False
+                                caret = len(code)
+                                pending_steps = 0
+                                forearm_spin.disarm()
+                                clap_count = 0
+                                clap_stage = ''
+                            # Pause / resume debugger immediately, without waiting for potential second clap
+                            elif execute_code and not pause and (interpreter_paused or not interpreter_finished_debug_and_print):
+                                if interpreter_paused:
                                     interpreter_paused = False
                                 else:
-                                    code = ''
-                                    caret = 0
-                                    code_output = ''
-                                    competition_end_time = None                 
-                        elif clap_count == 1:
-                            if clap_print1 == 0:
-                                clap_display_until = now + CLAP_SINGLE_DISPLAY_SECONDS
-                                clap_print1 = 1
-                                clap_display_count = 1
-                                if insert_mode:
-                                    # Leaving insert mode eats the whole clap
-                                    # sequence: the deferred start below never
-                                    # fires, and a second clap arriving right
-                                    # after starts a new sequence rather than
-                                    # completing a double clap and wiping the
-                                    # code that was just edited
-                                    insert_mode = False
-                                    caret = len(code)
-                                    pending_steps = 0
-                                    forearm_spin.disarm()
-                                    clap_count = 0
-                                    clap_stage = ''
-                                # Pause / resume debugger immediately, without waiting for potential second clap
-                                elif execute_code and not pause and (interpreter_paused or not interpreter_finished_debug_and_print):
-                                    if interpreter_paused:
-                                        interpreter_paused = False
-                                    else:
-                                        interpreter_paused = True
+                                    interpreter_paused = True
 
                 if last_command not in ['default', '']:
                     competition_end_time = None
