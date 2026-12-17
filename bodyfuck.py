@@ -1,5 +1,6 @@
 from Interpreter import Visualnterpreter
 from DrawUtils import SpeechBubble
+import argparse
 import bisect
 import cv2
 import datetime
@@ -562,7 +563,7 @@ class ForearmSpin:
         self.unspent -= steps * SPIN_DEGREES_PER_STEP
         return steps
 
-def main():
+def main(output_file=None):
     global CAMERA_INDEX
     global SHOW_GRID_LINES
     global THRESHOLD_DUCK_Y
@@ -592,6 +593,7 @@ def main():
     # The code is the bare command stream. The caret says where the next command
     # goes: pinned to the end of the code, until insert mode sets it loose.
     code = ''
+    saved_code = None
     caret = 0
     insert_mode = False
     lines_of_code = []
@@ -1244,6 +1246,11 @@ def main():
                     else:
                         cv2.setWindowProperty("BodyFuck", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
 
+            if output_file and code != saved_code:
+                with open(output_file, 'w') as f:
+                    f.write(code)
+                saved_code = code
+
             if len(code) == 0:
                 competition_started = False
                 competition_word_printed = False
@@ -1289,4 +1296,6 @@ def on_mouse(event, x, y, flags, param):
         return
     
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description='Gesture controlled brainfuck interpreter')
+    parser.add_argument('--output-file', metavar='PATH', help='keep this file updated with the current code')
+    main(parser.parse_args().output_file)

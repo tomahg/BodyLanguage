@@ -144,4 +144,11 @@ pip install -r requirements.txt
 python bodyfuck.py
 '''
 
+#### Writing the code to a file
+'''
+python bodyfuck.py --output-file code.bf
+'''
+
+The file always holds the current code, without spaces or line breaks, and is overwritten on every edit, also when code is deleted. Any existing content is replaced when the program starts.
+
 Enjoy!
