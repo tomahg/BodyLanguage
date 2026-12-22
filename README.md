@@ -72,13 +72,12 @@ Notice the input is not implemented, neither by me nor Nikolaos Hanselmann
 -	Single step back when paused: Point to the left with a straight right arm to travel back in time!
 -   Fast stepping when paused: Point, then keep the elbow out and crank the forearm around it, the way the hand points, for at least half a turn. The faster you crank, the faster the code steps.
 -   Insert mode: Fold your arms across your chest and hold it for a second. Implemented because the original language can only ever add code to the very end, so a single missing character in the middle means typing the whole program again.
--   Start over: Clap three times. Whatever mode you are in – editor, interpreter or insert mode – you end up at a blank screen with no code, and the duck line is calibrated to you: it is placed part of the way from your shoulders down to your hips (`DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS`, 50% by default), so it works even when your feet are out of frame. Implemented for stage performances, where fiddling with the camera or clicking to calibrate is clumsy. Every clap acts as soon as it lands, so the double clap still stops or clears at once; the third clap does the rest.
 
 ### Running the program, and it's two modes
 
 #### The code editor
 
-When the program starts you will see a video stream from your webcam. Any code you input will be shown with black background on the top of the screen. If you type a lot of code, you will see the four last lines. For improved readability five consequtive +'es og -'es will have a space after them. This makes it easier to read a lot of increments in a row, as you can count groups of five.
+When the program starts you will see a video stream from your webcam. Any code you input will be shown with black background on the top of the screen. If you type a lot of code, it scrolls sideways. For improved readability five consequtive +'es og -'es will have a space after them. This makes it easier to read a lot of increments in a row, as you can count groups of five.
 
 In the editor you can do the following
 
@@ -109,7 +108,7 @@ Note: When live coding, the interpreter will halt if your code contains incomple
 
 Everything above adds code to the end of the program, which is all the original bodyfuck can do. One wrong character halfway through, and there was nothing for it but to start over. Insert mode puts a caret in the code instead, and commands land there.
 
-Stop where you want to work: clap to pause the running code, then step to the exact character with the pointing gesture, or crank the forearm to travel further. Fold your arms across your chest, hold it for a second, and insert mode opens. A green caret appears, standing just after the character that ran last, and the run is stopped – the code has changed under it, so there is nothing sensible to carry on from.
+Stop where you want to work: clap to pause the running code, then step to the exact character with the pointing gesture, or crank the forearm to travel further. Fold your arms across your chest, hold it for a second, and insert mode opens. A yellow caret appears, standing just after the character that ran last, and the run is stopped – the code has changed under it, so there is nothing sensible to carry on from.
 
 In insert mode
 
@@ -125,7 +124,8 @@ In insert mode
 For debugging there are some keyboard commands available
 
 -   c: Show/hide the code
--   g: Show grid lines, to calibrate how far to the right/left you'll need to move, and how low you need to duck
+-   g: Show grid lines, to calibrate how far to the right/left you'll need to move, and how low you need to duck. Drag sideways to set the left and right limits, and click to set the duck line
+-   l: Switch between live and clap to run. In live mode all the code runs instantly on every edit, and a LIVE symbol is shown below the code. Otherwise the code runs when you clap
 -   p: Pause code input
 -   backspace: Delete single character
 -   delete: Clear all code
@@ -142,6 +142,11 @@ pip install -r requirements.txt
 '''
 .venv\Scripts\activate.bat
 python bodyfuck.py
+'''
+
+#### Starting in live mode
+'''
+python bodyfuck.py live
 '''
 
 #### Writing the code to a file

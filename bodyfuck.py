@@ -1,5 +1,6 @@
 from Interpreter import Visualnterpreter
-from DrawUtils import SpeechBubble
+from LiveInterpreter import LiveInterpreter
+from Overlay import GREEN, RED, SCALE, WHITE, Overlay
 import argparse
 import bisect
 import cv2
@@ -11,15 +12,9 @@ import os
 import time
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision as mp_vision
-from mediapipe.tasks.python.components.containers import NormalizedLandmark
 import numpy as np
 import requests
 
-FONT_SIZE = 10
-FONT_WEIGHT = 10
-MIN_CHARS_PER_LINE = 15
-MAX_LINES_OF_CODE = 2
-HORIZONTAL_MARGIN = 10
 FACEPALM_HEIGHT_FACTOR = 2.0
 
 # --- Timings ---------------------------------------------------------------
@@ -47,14 +42,11 @@ CLAP_HANDS_TOGETHER_SECONDS = 1.25
 
 # After a clap has been recognised: how long the Clap! banner stays up.
 # Every clap acts the moment it lands, and its banner doubles as the window in
-# which the next clap can still arrive and extend the sequence. The single clap
-# is the one exception to acting at once: the code is only run once its window
-# runs out, so a double clap never starts the code first. The double clap stops
-# or clears straight away, and a third clap inside its window does the rest.
-# The triple-clap banner is display only.
+# which a second clap can still arrive. The single clap is the one exception to
+# acting at once: the code is only run once its window runs out, so a double
+# clap never starts the code first. Further claps inside the window are ignored.
 CLAP_SINGLE_DISPLAY_SECONDS = 1.0
 CLAP_DOUBLE_DISPLAY_SECONDS = 1.0
-CLAP_TRIPLE_DISPLAY_SECONDS = 1.0
 
 # Interpreter pacing: shortest time between two executed brainfuck commands.
 # Inside a [ ] loop it runs faster, so loops do not take forever.
@@ -98,34 +90,35 @@ SPIN_MAX_DEGREES_PER_FRAME = 150.0
 SPIN_TIMEOUT_SECONDS = 0.4
 
 
-# Threshold can be updated by clicking the video stream
-# Use the g command to view and test the updated thresholds
+# Press g to show the thresholds. Then drag sideways to set left and right,
+# and click to set the duck line
 THRESHOLD_DUCK_Y = 250 # Full body: ~200, Office desk: ~400
 THRESHOLD_EDGE = 430
-
-# The triple clap places the duck line this many percent of the way from the
-# shoulders down to the hips. The feet are often out of frame, so the torso is
-# what the line is measured against. 0 is shoulder height, 100 hip height.
-DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS = 50
+THRESHOLD_LEFT_X = 640 - THRESHOLD_EDGE
+THRESHOLD_RIGHT_X = THRESHOLD_EDGE
+DRAG_START_X = None
 
 SHOW_GRID_LINES = False
 
 OFFSETS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'offsets.json')
 
 def load_offsets():
-    global THRESHOLD_DUCK_Y, THRESHOLD_EDGE
+    global THRESHOLD_DUCK_Y, THRESHOLD_EDGE, THRESHOLD_LEFT_X, THRESHOLD_RIGHT_X
     if os.path.exists(OFFSETS_FILE):
         try:
             with open(OFFSETS_FILE, 'r') as f:
                 data = json.load(f)
             THRESHOLD_DUCK_Y = data.get('THRESHOLD_DUCK_Y', THRESHOLD_DUCK_Y)
             THRESHOLD_EDGE = data.get('THRESHOLD_EDGE', THRESHOLD_EDGE)
+            THRESHOLD_LEFT_X = data.get('THRESHOLD_LEFT_X', 640 - THRESHOLD_EDGE)
+            THRESHOLD_RIGHT_X = data.get('THRESHOLD_RIGHT_X', THRESHOLD_EDGE)
         except (json.JSONDecodeError, IOError):
             pass
 
 def save_offsets():
     with open(OFFSETS_FILE, 'w') as f:
-        json.dump({'THRESHOLD_DUCK_Y': THRESHOLD_DUCK_Y, 'THRESHOLD_EDGE': THRESHOLD_EDGE}, f)
+        json.dump({'THRESHOLD_DUCK_Y': THRESHOLD_DUCK_Y, 'THRESHOLD_EDGE': THRESHOLD_EDGE,
+                   'THRESHOLD_LEFT_X': THRESHOLD_LEFT_X, 'THRESHOLD_RIGHT_X': THRESHOLD_RIGHT_X}, f)
 
 load_offsets()
 
@@ -140,19 +133,6 @@ _MODEL_FILES = {
 }
 _MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'annotator', _MODEL_FILES[POSE_MODEL])
 
-_FACE_LANDMARK_INDICES = {
-    mp_vision.PoseLandmark.LEFT_EYE.value,
-    mp_vision.PoseLandmark.RIGHT_EYE.value,
-    mp_vision.PoseLandmark.LEFT_EYE_INNER.value,
-    mp_vision.PoseLandmark.RIGHT_EYE_INNER.value,
-    mp_vision.PoseLandmark.LEFT_EAR.value,
-    mp_vision.PoseLandmark.RIGHT_EAR.value,
-    mp_vision.PoseLandmark.LEFT_EYE_OUTER.value,
-    mp_vision.PoseLandmark.RIGHT_EYE_OUTER.value,
-    mp_vision.PoseLandmark.NOSE.value,
-    mp_vision.PoseLandmark.MOUTH_LEFT.value,
-    mp_vision.PoseLandmark.MOUTH_RIGHT.value,
-}
 PoseLandmark = mp_vision.PoseLandmark
 
 class PoseDetector():
@@ -169,12 +149,11 @@ class PoseDetector():
             min_tracking_confidence=trackCon,
         )
         self.pose = mp_vision.PoseLandmarker.create_from_options(options)
-        self._connections = mp_vision.PoseLandmarksConnections.POSE_LANDMARKS
         self.detection_result = None
         # VIDEO mode wants timestamps that never stand still or go backwards
         self.last_timestamp_ms = -1
 
-    def process(self, img, draw=True):
+    def process(self, img):
         imgRGB = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(imgRGB))
         timestamp_ms = int(time.perf_counter() * 1000)
@@ -183,17 +162,11 @@ class PoseDetector():
         self.last_timestamp_ms = timestamp_ms
         self.detection_result = self.pose.detect_for_video(mp_image, timestamp_ms)
 
-        if self.detection_result.pose_landmarks and draw:
-            pose_landmarks = self.detection_result.pose_landmarks[0]
-            # Hide face landmarks by zeroing visibility
-            filtered = [
-                NormalizedLandmark(x=lm.x, y=lm.y, z=lm.z,
-                                   visibility=0.0 if i in _FACE_LANDMARK_INDICES else lm.visibility)
-                for i, lm in enumerate(pose_landmarks)
-            ]
-            mp_vision.drawing_utils.draw_landmarks(img, filtered, self._connections)
-
-        return img
+    def visible_points(self, img):
+        h, w, _ = img.shape
+        return {i: (lm.x * w, lm.y * h)
+                for pose in self.detection_result.pose_landmarks[:1]
+                for i, lm in enumerate(pose) if lm.visibility >= 0.5}
 
     def find_pixel_positions(self, img):
         self.landmark_list = []
@@ -226,10 +199,6 @@ class PoseDetector():
         x2, y2 = self.landmark_list[p2][1:]
         distance = math.sqrt((x2 - x1)**2 + (y2 - y1)**2)
         return distance  
-
-def get_text_width(text, font_face, font_scale, font_line_thickness):
-    ((txt_w, _), _) = cv2.getTextSize(text, font_face, font_scale, font_line_thickness)
-    return txt_w
 
 def draw_white_apha_box(img, x, y, h, w):
     # Crop the sub-rect from the image
@@ -346,65 +315,19 @@ def format_code(raw):
         else:
             run_command = command if command in '+-' else ''
             run_length = 1
-        # The caret belongs in front of the command, past any space that was
-        # just added, so that a space falling on a line break keeps the caret
-        # with the command rather than stranding it on the line above
+        # The caret belongs in front of the command, past any added space
         offsets.append(len(formatted))
         formatted.append(command)
     offsets.append(len(formatted))
     return ''.join(formatted), offsets
 
-def wrap_code(formatted, max_width):
-    # Break the formatted code into lines that fit the frame, and remember where
-    # each line starts, so a position in the code can be found again on screen
-    lines = []
-    starts = []
-    consumed = 0
-    left_to_print = formatted
-    while len(left_to_print) > 0:
-        if len(left_to_print) > MIN_CHARS_PER_LINE:
-            char_count = MIN_CHARS_PER_LINE
-            line_width = get_text_width(left_to_print[:char_count], cv2.FONT_HERSHEY_PLAIN, 2, 2)
-            while line_width < max_width and char_count < len(left_to_print):
-                char_count += 1
-                line_width = get_text_width(left_to_print[:char_count], cv2.FONT_HERSHEY_PLAIN, 2, 2)
-            if line_width > max_width:
-                char_count -= 1
-            if char_count > len(left_to_print):
-                char_count = len(left_to_print)
-        else:
-            char_count = len(left_to_print)
-        line = left_to_print[:char_count]
-        # A formatting space landing on a line break is not drawn, so the line
-        # starts at the first command after it
-        starts.append(consumed + len(line) - len(line.lstrip(' ')))
-        lines.append(line.strip())
-        consumed += char_count
-        left_to_print = left_to_print[char_count:]
-    return lines, starts
-
-def caret_line_and_char(caret, offsets, lines, starts):
-    # Where on screen the caret stands: in front of the command it points at,
-    # which puts it at the start of the next line when that command begins one
-    if len(lines) == 0:
-        return 0, 0
-    formatted_index = offsets[caret]
-    line_number = bisect.bisect_right(starts, formatted_index) - 1
-    if line_number < 0:
-        line_number = 0
-    char_number = min(formatted_index - starts[line_number], len(lines[line_number]))
-    return char_number, line_number
-
-def code_pointer_to_raw(char_number, line_number, offsets, lines, starts):
+def code_pointer_to_raw(char_number, offsets):
     # Which command in the raw code the interpreter is standing on, given where
-    # it is on screen. Below zero means it has not run anything yet, and the
-    # length of the code means it has run off the end.
-    if char_number == None or line_number == None:
+    # it is in the formatted code. Below zero means it has not run anything yet,
+    # and the length of the code means it has run off the end.
+    if char_number is None or char_number < 0:
         return -1
-    if char_number < 0 or line_number < 0 or line_number >= len(lines):
-        return -1
-    formatted_index = starts[line_number] + min(char_number, len(lines[line_number]))
-    return min(bisect.bisect_left(offsets, formatted_index), len(offsets) - 1)
+    return min(bisect.bisect_left(offsets, char_number), len(offsets) - 1)
 
 def insert_at_caret(code, caret, command):
     # Outside insert mode the caret is pinned to the end of the code, so this is
@@ -563,10 +486,9 @@ class ForearmSpin:
         self.unspent -= steps * SPIN_DEGREES_PER_STEP
         return steps
 
-def main(output_file=None):
+def main(output_file=None, live_mode=False):
     global CAMERA_INDEX
     global SHOW_GRID_LINES
-    global THRESHOLD_DUCK_Y
 
     detector = PoseDetector()
     cap = cv2.VideoCapture(CAMERA_INDEX)
@@ -596,18 +518,9 @@ def main(output_file=None):
     saved_code = None
     caret = 0
     insert_mode = False
-    lines_of_code = []
-    line_starts = []
-    # Where the highlighted command is, kept between frames because the
-    # interpreter only reports it on the frames it actually steps
-    c, l = 0, 0
-
-    # clap_count drives the single and double clap, and can be reset part way
-    # through a sequence, by leaving insert mode or the program finishing.
-    # clap_total counts every clap in the sequence regardless, so three claps
-    # always make a triple clap, whatever mode they started in.
+    # Can be reset part way through a sequence, by leaving insert mode or the
+    # program finishing
     clap_count = 0
-    clap_total = 0
     # Which banner is up, 0 when no clap sequence is going on
     clap_display_count = 0
     clap_stage = ''
@@ -623,7 +536,6 @@ def main(output_file=None):
     interpreter_paused = False
     interpreter_stopped = False
     interpreter_error = False
-    interpreter_error_line = 0
     interpreter_error_char = 0
     # Steps the paused debugger owes: positive forwards, negative backwards
     pending_steps = 0
@@ -632,7 +544,8 @@ def main(output_file=None):
     interpreter = Visualnterpreter()
     interpreter.step_interval_seconds = INTERPRETER_STEP_SECONDS
     interpreter.loop_step_interval_seconds = INTERPRETER_LOOP_STEP_SECONDS
-    speech_bubble = SpeechBubble()
+    live = LiveInterpreter()
+    overlay = Overlay()
 
     competition_start_time = None
     competition_end_time = None
@@ -646,6 +559,7 @@ def main(output_file=None):
     print('        c: Toggle code view')
     print('        f: Toggle facepalm overlay')
     print('        g: Toggle grid')
+    print('        l: Toggle live mode')
     print('        p: Pause')
     print('backspace: Delete single character')
     print('   delete: Clear code')
@@ -659,12 +573,10 @@ def main(output_file=None):
             if ready:    
                 now = time.perf_counter()
                 frame = cv2.flip(flipped_frame, 1)
-                annotated_frame = detector.process(frame, draw=not pause)
+                detector.process(frame)
                 landmarks = detector.find_pixel_positions(frame)
 
                 h, w, _ = frame.shape
-                THRESHOLD_LEFT_X = 640 - THRESHOLD_EDGE
-                THRESHOLD_RIGHT_X = THRESHOLD_EDGE
 
                 # The formatting is worked out fresh from the raw code every
                 # frame, so a command inserted into the middle of a long run of
@@ -677,28 +589,34 @@ def main(output_file=None):
                     pending_steps = 0
                 caret = max(0, min(caret, len(code)))
 
-                if show_code_lines:
-                    lines_of_code, line_starts = wrap_code(formatted_code, w - HORIZONTAL_MARGIN)
-                    code_changed = lines_of_code != interpreter.code
-                    interpreter.input_code(lines_of_code)
+                code_lines = [formatted_code] if code else []
+                if not live_mode and code_lines != interpreter.code:
+                    interpreter.input_code(code_lines)
+                    ok, (_, interpreter_error_char) = interpreter.build_jumpmap()
+                    if ok:
+                        if interpreter_error:
+                            interpreter_paused = False
+                        interpreter_error = False
+                    else:
+                        interpreter_error = True
+                        interpreter_paused = True
 
-                    if code_changed:
-                        ok, (interpreter_error_line, interpreter_error_char) = interpreter.build_jumpmap()
-                        if ok:
-                            if interpreter_error:
-                                interpreter_paused = False
-                            interpreter_error = False
-                        else:
-                            interpreter_error = True
-                            interpreter_paused = True
+                    # Editing outside insert mode always happens at the end
+                    # of the code, so everything in front of the edit keeps
+                    # its place. What was deleted off the end does not: the
+                    # pointer, and the positions remembered for travelling
+                    # back in time, have no command left to stand on.
+                    if execute_code:
+                        interpreter.clamp_to_code()
 
-                        # Editing outside insert mode always happens at the end
-                        # of the code, so everything in front of the edit keeps
-                        # its place. What was deleted off the end does not: the
-                        # pointer, and the positions remembered for travelling
-                        # back in time, have no command left to stand on.
-                        if execute_code:
-                            interpreter.clamp_to_code()
+                run_view = None
+                output_color = GREEN if COMPETITION_MODE and code_output == COMPETITION_WORD else WHITE
+                # Positions in the raw code
+                focus = caret
+                executed = None
+                error = None
+                badges = []
+                bubble = None
 
                 if SHOW_GRID_LINES:
                     cv2.line(frame, (THRESHOLD_LEFT_X, 0), (THRESHOLD_LEFT_X, h), (111,111,111), 2)
@@ -706,20 +624,16 @@ def main(output_file=None):
                     cv2.line(frame, (0, THRESHOLD_DUCK_Y), (w, THRESHOLD_DUCK_Y), (111,111,111), 2)
                 # w = 640
                 # h = 480
-                if insert_mode:
-                    # Nothing runs while the caret is out, so nothing of the
-                    # interpreter is shown either: no cells, no output, no
-                    # highlighted command. Only the code, and the caret in it.
-                    if show_code_lines:
-                        caret_char, caret_line = caret_line_and_char(caret, caret_offsets, lines_of_code, line_starts)
-                        interpreter.scroll_into_view(caret_line)
-                        interpreter.debug_lines_of_code(frame, (int(HORIZONTAL_MARGIN / 2)), minimum_lines = 1)
-                        interpreter.draw_caret(frame, caret_char, caret_line, (int(HORIZONTAL_MARGIN / 2)))
+                if live_mode:
+                    live.edit(code)
+                    code_output = live.output
+                    executed = live.position
+                    if code[executed:executed + 1] == ']':
+                        error = executed
+                    run_view = (live.cells, live.cell_pointer, code_output, output_color)
 
                 elif execute_code:
                     finished = False
-                    interpreter.scroll_into_view(interpreter.code_pointer_line)
-                    interpreter.debug_lines_of_code(frame, (int(HORIZONTAL_MARGIN / 2)))
                     # The end of the program is the end. Stepping forwards stops at
                     # the last character, so a crank that keeps turning after the
                     # program ran out does not pile up steps to nowhere. Travelling
@@ -740,12 +654,12 @@ def main(output_file=None):
                         for _ in range(steps):
                             o = ''
                             if not interpreter_paused:
-                                finished, remember, c, l, o = interpreter.step()
+                                finished, remember, _, _, o = interpreter.step()
                             elif forwards:
-                                finished, remember, c, l, o = interpreter.step(single_step=True)
+                                finished, remember, _, _, o = interpreter.step(single_step=True)
                             else:
                                 interpreter_finished_debug_and_print = False
-                                finished, remember, c, l, complete_outout = interpreter.step_back()
+                                finished, remember, _, _, complete_outout = interpreter.step_back()
 
                             if o:
                                 code_output += o
@@ -766,22 +680,17 @@ def main(output_file=None):
                         if finished and not interpreter_finished_debug_and_print:
                             interpreter_finished_debug_and_print = True
                             interpreter_paused = True
-                    interpreter.print_cells(frame)
-                    if code_output == COMPETITION_WORD or COMPETITION_MODE == False:
-                        interpreter.print_outout(frame, code_output, (0,255,0))
-                    else:
-                        if interpreter_finished_debug_and_print:                        
-                            interpreter.print_outout(frame, code_output, (0,0,255))
-                        else:
-                            interpreter.print_outout(frame, code_output, (255,255,255))
+                    if COMPETITION_MODE and interpreter_finished_debug_and_print and code_output != COMPETITION_WORD:
+                        output_color = RED
+                    run_view = (interpreter.cells, interpreter.cell_pointer, code_output, output_color)
 
+                    focus = min(code_pointer_to_raw(interpreter.code_pointer_char, caret_offsets) + 1, len(code))
                     if interpreter_error:
-                        interpreter.highlight_debug_command(frame, interpreter_error_char, interpreter_error_line, (int(HORIZONTAL_MARGIN / 2)), (0, 0, 255))
+                        error = code_pointer_to_raw(interpreter_error_char, caret_offsets)
                     elif pause or (not finished and not interpreter_stopped and not interpreter_finished_debug_and_print):
-                        interpreter.highlight_debug_command(frame, c, l, (int(HORIZONTAL_MARGIN / 2)))                        
+                        executed = focus
 
-                elif show_code_lines:
-                    interpreter.print_lines_of_code(frame, MAX_LINES_OF_CODE, (int(HORIZONTAL_MARGIN / 2)))
+                code_view = (code, formatted_code, caret_offsets, focus, executed, error, insert_mode) if show_code_lines else None
 
                 if len(landmarks) and not pause:
                     elbow_l = detector.find_angle(PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_ELBOW, PoseLandmark.LEFT_WRIST)
@@ -794,6 +703,7 @@ def main(output_file=None):
                     # Diagnostic overlay: show which facepalm requirements are (un)met.
                     if show_facepalm_overlay:
                         draw_facepalm_overlay(frame, landmarks)
+                        code_view = None
 
                     # Elbow positions
                     elbow_left_straight = elbow_l > 130
@@ -863,8 +773,7 @@ def main(output_file=None):
                     # delete it repeats.
                     if forearm_spin.is_spinning(now) or delete_spin.is_spinning(now):
                         if delete_spin.is_spinning(now):
-                            speech_bubble.draw(frame, landmarks[PoseLandmark.MOUTH_RIGHT][1],
-                                               landmarks[PoseLandmark.MOUTH_RIGHT][2], half_upper_arm)
+                            bubble = (*landmarks[PoseLandmark.MOUTH_RIGHT][1:], half_upper_arm)
 
                     # Arms folded across the chest, opening insert mode, where
                     # commands land at the caret instead of at the end of the
@@ -884,7 +793,7 @@ def main(output_file=None):
                             if execute_code:
                                 # The highlighted command has just run, so the
                                 # caret goes right after it
-                                pointer_raw = code_pointer_to_raw(interpreter.code_pointer_char, interpreter.code_pointer_line, caret_offsets, lines_of_code, line_starts)
+                                pointer_raw = code_pointer_to_raw(interpreter.code_pointer_char, caret_offsets)
                                 caret = min(pointer_raw + 1, len(code))
                                 # Editing pulls the code out from under the run,
                                 # so the run is stopped, as if by a double clap
@@ -901,9 +810,7 @@ def main(output_file=None):
                             code, caret = insert_at_caret(code, caret, last_command)
                             command_started_at = now
                         if now - command_started_at >= COMMAND_OVERLAY_DELAY_SECONDS:
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            # Print . a litle higher than other commands
-                            cv2.putText(frame, '.', (280+15, 200-30), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)
+                            badges.append(('.', 320))
 
                     # Stepping debugger forward/back, and arming the spin.
                     # The pose has to be held for a moment, and the other arm
@@ -949,9 +856,7 @@ def main(output_file=None):
                                 command_started_at = now
                                 code, caret = delete_before_caret(code, caret)
                             last_command = '⌫'
-                        bubble_x = landmarks[PoseLandmark.MOUTH_RIGHT][1]
-                        bubble_y = landmarks[PoseLandmark.MOUTH_RIGHT][2]
-                        speech_bubble.draw(frame, bubble_x, bubble_y, half_upper_arm)
+                        bubble = (*landmarks[PoseLandmark.MOUTH_RIGHT][1:], half_upper_arm)
 
                     # Double-up, not included in original spec
                     elif landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm and landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm: 
@@ -963,9 +868,7 @@ def main(output_file=None):
                             code, caret = insert_at_caret(code, caret, '++')
                             command_started_at = now
                         if now - command_started_at >= COMMAND_OVERLAY_DELAY_SECONDS:
-                            draw_white_apha_box(frame, 145, 95, 110, 355)
-                            cv2.putText(frame, '+', (140, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)
-                            cv2.putText(frame, '+', (380, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)                                
+                            badges += [('+', 205), ('+', 445)]
                
                     # Hands up!
                     elif landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm or landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm : 
@@ -978,11 +881,9 @@ def main(output_file=None):
 
                         if now - command_started_at >= COMMAND_OVERLAY_DELAY_SECONDS:
                             if landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm: 
-                                draw_white_apha_box(frame, 145, 95, 110, 120)
-                                cv2.putText(frame, '+', (140, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT) 
+                                badges.append(('+', 205))
                             if landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.NOSE][2] - upper_arm:
-                                draw_white_apha_box(frame, 385, 95, 110, 120)
-                                cv2.putText(frame, '+', (380, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)
+                                badges.append(('+', 445))
             
                     # Duck, shoulders below threshold
                     elif landmarks[PoseLandmark.LEFT_SHOULDER][2] > THRESHOLD_DUCK_Y and landmarks[PoseLandmark.RIGHT_SHOULDER][2] > THRESHOLD_DUCK_Y: 
@@ -991,8 +892,7 @@ def main(output_file=None):
                             code, caret = insert_at_caret(code, caret, last_command)
                             command_started_at = now
                         if now - command_started_at >= COMMAND_OVERLAY_DELAY_SECONDS:
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            cv2.putText(frame, '-', (280-20, 200-5), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)   
+                            badges.append(('-', 320))
                 
                     # Body to the left
                     elif landmarks[PoseLandmark.LEFT_SHOULDER][1] < THRESHOLD_LEFT_X and landmarks[PoseLandmark.RIGHT_SHOULDER][1] < THRESHOLD_LEFT_X:
@@ -1001,15 +901,12 @@ def main(output_file=None):
                             command_started_at = now
                         held_seconds = now - command_started_at
                         if held_seconds >= COMMAND_OVERLAY_DELAY_SECONDS and held_seconds < BRACKET_HOLD_SECONDS:
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            cv2.putText(frame, '<', (260+5, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)
+                            badges.append(('<', 320))
                         if held_seconds > BRACKET_HOLD_SECONDS:
                             if last_command != '[':
                                 last_command = '['
                                 code, caret = insert_at_caret(code, caret, last_command)
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            # [ is strangely large, print it a little smaller, and further up, than other commands
-                            cv2.putText(frame, '[', (280+20, 200-25), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE - 5, (0,0,255), FONT_WEIGHT)   
+                            badges.append(('[', 320))
                 
                     # Body to the right
                     elif landmarks[PoseLandmark.LEFT_SHOULDER][1] > THRESHOLD_RIGHT_X and landmarks[PoseLandmark.RIGHT_SHOULDER][1] > THRESHOLD_RIGHT_X:
@@ -1018,15 +915,12 @@ def main(output_file=None):
                             command_started_at = now
                         held_seconds = now - command_started_at
                         if held_seconds >= COMMAND_OVERLAY_DELAY_SECONDS and held_seconds < BRACKET_HOLD_SECONDS:
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            cv2.putText(frame, '>', (260+5, 200), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE, (0,0,255), FONT_WEIGHT)
+                            badges.append(('>', 320))
                         if held_seconds > BRACKET_HOLD_SECONDS:
                             if last_command != ']':
                                 last_command = ']'
                                 code, caret = insert_at_caret(code, caret, last_command)
-                            draw_white_apha_box(frame, 260, 95, 110, 120)
-                            # ] is strangely large, print it a little smaller, and further up, than other commands
-                            cv2.putText(frame, ']', (280+20, 200-25), cv2.FONT_HERSHEY_PLAIN, FONT_SIZE - 5, (0,0,255), FONT_WEIGHT)   
+                            badges.append((']', 320))
 
                     else:
                         if last_command in ['<','>']:
@@ -1039,62 +933,32 @@ def main(output_file=None):
                         shoulder_r = detector.find_angle(PoseLandmark.LEFT_HIP, PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_ELBOW)
                         shoulder_l = detector.find_angle(PoseLandmark.RIGHT_HIP, PoseLandmark.RIGHT_SHOULDER, PoseLandmark.RIGHT_ELBOW)
                         if shoulder_r < 60 and shoulder_l < 60: # Arms facing downwards
-                            # Remember that right and left are mirrored, because the image is flipped
-                            if landmarks[PoseLandmark.LEFT_SHOULDER][1] < 500 and landmarks[PoseLandmark.RIGHT_SHOULDER][1] < 500: # not too far right
-                                if landmarks[PoseLandmark.LEFT_SHOULDER][1] > 140 and landmarks[PoseLandmark.RIGHT_SHOULDER][1] > 140: # not too far left
-                                    last_command = 'default'
-                                    print_lock = 0 # Must return to default between each print command
-                                    facepalm_lock = 0
-                                
+                            last_command = 'default'
+                            print_lock = 0 # Must return to default between each print command
+                            facepalm_lock = 0
+
                         if clap_display_count > 0:
                             if now < clap_display_until:
-                                if clap_display_count >= 3:
-                                    banner = 'Clap! Clap! Clap!'
-                                    banner_w = get_text_width(banner, cv2.FONT_HERSHEY_PLAIN, 3, FONT_WEIGHT)
-                                    banner_x = int((w - banner_w) / 2)
-                                    draw_white_apha_box(frame, max(0, banner_x - 20), 95, 110, min(w, banner_w + 40))
-                                    cv2.putText(frame, banner, (banner_x, 170), cv2.FONT_HERSHEY_PLAIN, 3, (0,0,255), FONT_WEIGHT)
-                                elif clap_display_count == 2:
-                                    draw_white_apha_box(frame, 120, 95, 110, 400)
-                                    cv2.putText(frame, 'Clap! Clap!', (150, 180), cv2.FONT_HERSHEY_PLAIN, 4, (0,0,255), FONT_WEIGHT)
-                                elif clap_display_count == 1:
-                                    draw_white_apha_box(frame, 200-10, 95, 110, 220)
-                                    cv2.putText(frame, 'Clap!', (225, 180), cv2.FONT_HERSHEY_PLAIN, 4, (0,0,255), FONT_WEIGHT)
+                                badges.append((' '.join(['Clap!'] * clap_display_count), 320))
                             else:
                                 if clap_count == 1:
                                     competition_end_time = datetime.datetime.now()
-                                    if execute_code:
-                                        if interpreter_finished_debug_and_print or interpreter_stopped:
-                                            interpreter.input_code(lines_of_code)
-                                            ok, (interpreter_error_line, interpreter_error_char) = interpreter.prepare_code()
-                                            code_output = ''
-                                            execute_code = True
-                                            if not ok:
-                                                interpreter_error = True
-                                                interpreter_stopped = True
-                                            else:
-                                                interpreter_error = False
-                                                interpreter_paused = False
-                                                interpreter_stopped = False
-                                                interpreter_finished_debug_and_print = False
-                                    else:
-                                        if len(code) > 0:
-                                            interpreter.input_code(lines_of_code)
-                                            ok, (interpreter_error_line, interpreter_error_char) = interpreter.prepare_code()
-                                            code_output = ''
-                                            execute_code = True
-                                            if not ok:
-                                                interpreter_error = True
-                                                interpreter_stopped = True
-                                            else:                                                                                        
-                                                interpreter_error = False
-                                                interpreter_paused = False
-                                                interpreter_stopped = False
-                                                interpreter_finished_debug_and_print = False
+                                    can_start = not execute_code or interpreter_finished_debug_and_print or interpreter_stopped
+                                    if can_start and code and not live_mode:
+                                        ok, (_, interpreter_error_char) = interpreter.prepare_code()
+                                        code_output = ''
+                                        execute_code = True
+                                        if not ok:
+                                            interpreter_error = True
+                                            interpreter_stopped = True
+                                        else:
+                                            interpreter_error = False
+                                            interpreter_paused = False
+                                            interpreter_stopped = False
+                                            interpreter_finished_debug_and_print = False
                                 clap_display_count = 0
                                 clap_stage = ''
                                 clap_count = 0
-                                clap_total = 0
 
                         clapped = False
                         if last_command == 'default' or last_command == '':
@@ -1107,44 +971,12 @@ def main(output_file=None):
                                 if landmarks[PoseLandmark.LEFT_WRIST][2] < landmarks[PoseLandmark.LEFT_ELBOW][2] and landmarks[PoseLandmark.RIGHT_WRIST][2] < landmarks[PoseLandmark.RIGHT_ELBOW][2]:
                                     clap_stage = 'clap'
                                     clap_count += 1
-                                    clap_total += 1
                                     clapped = True
 
                         # Every clap acts as soon as it lands, and opens the
                         # window for the next one. Only the start of the code
                         # waits, for the single clap's window to run out above.
-                        if clapped and clap_total >= 3:
-                            # Triple clap: back to a blank screen, whatever mode
-                            # it started in, with the duck line calibrated to
-                            # whoever is standing there. Meant for the stage,
-                            # where nobody wants to fiddle with the camera.
-                            clap_display_until = now + CLAP_TRIPLE_DISPLAY_SECONDS
-                            clap_display_count = 3
-                            # The sequence ends here, a fourth clap starts anew
-                            clap_count = 0
-                            clap_total = 0
-                            clap_stage = ''
-
-                            shoulders_y = (landmarks[PoseLandmark.LEFT_SHOULDER][2] + landmarks[PoseLandmark.RIGHT_SHOULDER][2]) / 2
-                            hips_y = (landmarks[PoseLandmark.LEFT_HIP][2] + landmarks[PoseLandmark.RIGHT_HIP][2]) / 2
-                            duck_y = int(shoulders_y + (hips_y - shoulders_y) * DUCK_LINE_PERCENT_SHOULDERS_TO_HIPS / 100)
-                            # The hips may be guessed outside the frame, where
-                            # the shoulders could never reach the line
-                            THRESHOLD_DUCK_Y = max(0, min(duck_y, h - 1))
-                            save_offsets()
-
-                            insert_mode = False
-                            pending_steps = 0
-                            forearm_spin.disarm()
-                            execute_code = False
-                            interpreter_paused = False
-                            code = ''
-                            caret = 0
-                            code_output = ''
-                            competition_end_time = None
-                            # Make sure cells at the bottom of the screen is hidden
-                            ok, (interpreter_error_line, interpreter_error_char) = interpreter.prepare_code()
-                        elif clapped and clap_count >= 2:
+                        if clapped and clap_count == 2:
                             clap_display_until = now + CLAP_DOUBLE_DISPLAY_SECONDS
                             clap_display_count = 2
                             # If interpreter is running: stop it
@@ -1165,8 +997,7 @@ def main(output_file=None):
                                 # start never fires, and a second clap arriving
                                 # right after counts as a single clap rather than
                                 # completing a double clap and wiping the code
-                                # that was just edited. It still counts towards
-                                # a triple clap, through clap_total.
+                                # that was just edited.
                                 insert_mode = False
                                 caret = len(code)
                                 pending_steps = 0
@@ -1183,6 +1014,7 @@ def main(output_file=None):
                 if last_command not in ['default', '']:
                     competition_end_time = None
 
+                stopwatch = None
                 if COMPETITION_MODE:
                     if competition_started or competition_word_printed:
                         if competition_word_printed:
@@ -1193,16 +1025,12 @@ def main(output_file=None):
                             else:
                                 elapsed = competition_end_time - competition_start_time
 
-                        score_color = (0,255,0)
-                        formatted_time = f"{elapsed.seconds // 60}:{elapsed.seconds % 60:02}"
-                        offset = interpreter.get_text_width(formatted_time, cv2.FONT_HERSHEY_PLAIN, 2, 2) - 2
-                        cv2.putText(frame, formatted_time, (8 * 79 - offset, 465), cv2.FONT_HERSHEY_PLAIN, 2, score_color, 2)
-
-
+                        stopwatch = f"{elapsed.seconds // 60}:{elapsed.seconds % 60:02}"
 
                 cv2.namedWindow('BodyFuck', cv2.WINDOW_NORMAL)
                 cv2.setMouseCallback('BodyFuck', on_mouse)
-                cv2.imshow('BodyFuck', annotated_frame)
+                skeleton = {} if pause else detector.visible_points(frame)
+                cv2.imshow('BodyFuck', overlay.draw(frame, skeleton, code_view, badges, bubble, run_view, stopwatch, live_mode))
 
             key = cv2.waitKeyEx(1)
 
@@ -1216,6 +1044,12 @@ def main(output_file=None):
                     show_facepalm_overlay = not show_facepalm_overlay
                 elif key == ord('g') or key == ord('G'): #Toggle grid
                     SHOW_GRID_LINES = not SHOW_GRID_LINES
+                elif key == ord('l') or key == ord('L'): #Toggle live mode
+                    live_mode = not live_mode
+                    execute_code = False
+                    interpreter_paused = False
+                    pending_steps = 0
+                    code_output = ''
                 elif key == 8: #Backspace
                     code, caret = delete_before_caret(code, caret)
                     if code == '':
@@ -1234,7 +1068,7 @@ def main(output_file=None):
                     interpreter_paused = False
                     competition_end_time = None
                     # Make sure cells at the bottom of the screen is hidden
-                    ok, (interpreter_error_line, interpreter_error_char) = interpreter.prepare_code()
+                    ok, (_, interpreter_error_char) = interpreter.prepare_code()
                     # un-pause
                     pause = False
                 elif key == ord('p') or key == ord('P'): #Pause
@@ -1285,17 +1119,26 @@ def main(output_file=None):
         cv2.destroyAllWindows()
 
 def on_mouse(event, x, y, flags, param):
-    global THRESHOLD_EDGE, THRESHOLD_DUCK_Y
-    if event == cv2.EVENT_LBUTTONDOWN and SHOW_GRID_LINES:
-        if x > (640/2):
-            THRESHOLD_EDGE = x
-        else:
-            THRESHOLD_EDGE = 640 - x
-        THRESHOLD_DUCK_Y = y
-        save_offsets()
+    global DRAG_START_X, THRESHOLD_LEFT_X, THRESHOLD_RIGHT_X, THRESHOLD_DUCK_Y
+    if not SHOW_GRID_LINES:
+        DRAG_START_X = None
         return
-    
+    x, y = max(0, min(int(x / SCALE), 639)), int(y / SCALE)
+    if event == cv2.EVENT_LBUTTONDOWN:
+        DRAG_START_X = x
+    elif DRAG_START_X is not None:
+        dragged = abs(x - DRAG_START_X) > 10
+        if dragged:
+            THRESHOLD_LEFT_X, THRESHOLD_RIGHT_X = sorted((DRAG_START_X, x))
+        if event == cv2.EVENT_LBUTTONUP:
+            if not dragged:
+                THRESHOLD_DUCK_Y = y
+            DRAG_START_X = None
+            save_offsets()
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Gesture controlled brainfuck interpreter')
+    parser.add_argument('mode', nargs='?', choices=['live'], help='start in live mode')
     parser.add_argument('--output-file', metavar='PATH', help='keep this file updated with the current code')
-    main(parser.parse_args().output_file)
+    args = parser.parse_args()
+    main(args.output_file, args.mode == 'live')
